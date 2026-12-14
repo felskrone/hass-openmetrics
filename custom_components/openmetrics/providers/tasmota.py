@@ -1,11 +1,19 @@
 """Tasmota metrics provider."""
 
+import logging
 import re
 from datetime import datetime
 from time import time
 from typing import Any
 
 from homeassistant.util import dt as dt_util
+
+_LOGGER = logging.getLogger(__name__)
+
+# Maximum plausible continuous power (kW) used to reject corrupt smart meter jumps
+SMART_METER_MAX_POWER_KW = 100.0
+SMART_METER_MIN_PLAUSIBLE_DELTA_KWH = 5.0
+SMART_METER_BASELINE_CONFIRMATIONS = 5
 
 from ..const import (
     METRIC_CURRENT_AMPERES,
@@ -133,6 +141,97 @@ class TasmotaProvider(MetricsProvider):
         """Initialize Tasmota provider."""
         super().__init__(PROVIDER_NAME_TASMOTA, RESOURCE_TYPE_NODE)
         self.provider_filters = PROVIDER_FILTERS
+        self._meter_energy_state: dict[str, dict[str, Any]] = {}
+
+    def _sanitize_meter_energy(
+        self,
+        resource: str,
+        metric_key: str,
+        value: float,
+        *,
+        allow_zero: bool = False,
+    ) -> float | None:
+        """Guard cumulative smart meter counters against transient corrupt UART frames.
+
+        Optical IR smart meter readers (SML/D0) occasionally emit truncated or
+        digit-dropped readings (e.g. 18365.599 -> 8365.599 or 1833.0 or 0.0) for a
+        single poll, which would otherwise trigger Home Assistant's total_increasing
+        reset heuristic and add the entire lifetime meter reading to Energy stats.
+        """
+        state_key = f"{resource}:{metric_key}"
+        state = self._meter_energy_state.get(state_key)
+
+        if value < 0 or (not allow_zero and value <= 0):
+            if state is not None:
+                _LOGGER.warning(
+                    "Ignoring invalid smart meter %s reading %.3f for %s (keeping %.3f)",
+                    metric_key,
+                    value,
+                    resource,
+                    state["value"],
+                )
+                return state["value"]
+            return None
+
+        now = time()
+        if state is None:
+            self._meter_energy_state[state_key] = {
+                "value": value,
+                "ts": now,
+                "candidate": None,
+                "candidate_count": 0,
+            }
+            return value
+
+        prev_val = state["value"]
+        elapsed = max(1.0, now - state["ts"])
+        max_delta = max(
+            SMART_METER_MIN_PLAUSIBLE_DELTA_KWH,
+            elapsed * SMART_METER_MAX_POWER_KW / 3600.0,
+        )
+
+        if prev_val <= value <= prev_val + max_delta:
+            state["value"] = value
+            state["ts"] = now
+            state["candidate"] = None
+            state["candidate_count"] = 0
+            return value
+
+        # Outlier detected: confirm consecutive consistent readings before accepting
+        # a genuine baseline shift (e.g. physical meter replacement).
+        candidate = state["candidate"]
+        if candidate is not None and candidate <= value <= candidate + max_delta:
+            state["candidate"] = value
+            state["candidate_count"] += 1
+        else:
+            state["candidate"] = value
+            state["candidate_count"] = 1
+
+        if state["candidate_count"] >= SMART_METER_BASELINE_CONFIRMATIONS:
+            _LOGGER.warning(
+                "Accepting new smart meter %s baseline %.3f for %s after %d consistent readings (previous %.3f)",
+                metric_key,
+                value,
+                resource,
+                state["candidate_count"],
+                prev_val,
+            )
+            state["value"] = value
+            state["ts"] = now
+            state["candidate"] = None
+            state["candidate_count"] = 0
+            return value
+
+        _LOGGER.warning(
+            "Ignoring implausible smart meter %s reading %.3f for %s (previous %.3f, strike %d/%d)",
+            metric_key,
+            value,
+            resource,
+            prev_val,
+            state["candidate_count"],
+            SMART_METER_BASELINE_CONFIRMATIONS,
+        )
+        return prev_val
 
     def _get_or_create_resource(
         self, resources: dict, resource_name: str
@@ -310,18 +409,25 @@ class TasmotaProvider(MetricsProvider):
                 TASMOTA_ENERGY_POWER_KILOWATTS_TOTAL
             ]
 
-        # Smart meter metrics (ignore transient 0.0 counter reads before SML UART sync)
-        if (
-            TASMOTA_SENSOR_ENERGY_IMPORT in metrics
-            and metrics[TASMOTA_SENSOR_ENERGY_IMPORT] > 0
-        ):
-            sensor_metrics[METRIC_METER_ENERGY_IMPORT_KWH] = metrics[
-                TASMOTA_SENSOR_ENERGY_IMPORT
-            ]
+        # Smart meter metrics (filter transient 0.0 and corrupt/truncated SML frames)
+        if TASMOTA_SENSOR_ENERGY_IMPORT in metrics:
+            sanitized_import = self._sanitize_meter_energy(
+                resource,
+                METRIC_METER_ENERGY_IMPORT_KWH,
+                float(metrics[TASMOTA_SENSOR_ENERGY_IMPORT]),
+                allow_zero=False,
+            )
+            if sanitized_import is not None:
+                sensor_metrics[METRIC_METER_ENERGY_IMPORT_KWH] = sanitized_import
         if TASMOTA_SENSOR_ENERGY_EXPORT in metrics:
-            sensor_metrics[METRIC_METER_ENERGY_EXPORT_KWH] = metrics[
-                TASMOTA_SENSOR_ENERGY_EXPORT
-            ]
+            sanitized_export = self._sanitize_meter_energy(
+                resource,
+                METRIC_METER_ENERGY_EXPORT_KWH,
+                float(metrics[TASMOTA_SENSOR_ENERGY_EXPORT]),
+                allow_zero=True,
+            )
+            if sanitized_export is not None:
+                sensor_metrics[METRIC_METER_ENERGY_EXPORT_KWH] = sanitized_export
         if TASMOTA_SENSOR_POWER in metrics:
             sensor_metrics[METRIC_METER_POWER_WATTS] = metrics[TASMOTA_SENSOR_POWER]
         for metric_key, metric_value in metrics.items():
